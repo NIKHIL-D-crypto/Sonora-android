@@ -1,0 +1,153 @@
+# SONORA -> Android APK. Save as .github/workflows/apk.yml (index.html and icon-512.png at the repo root),
+# then Actions -> "Build APK" -> Run workflow. The APK appears under the repo's Releases.
+# Optional secret DEBUG_KEYSTORE_B64 = one fixed signing key, so a new build installs over the old app
+# instead of needing an uninstall (which wipes the library). Make it once, on any computer:
+#   keytool -genkey -keystore debug.keystore -storepass android -keypass android -alias androiddebugkey \
+#     -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug" && base64 -w0 debug.keystore
+name: Build APK
+on: workflow_dispatch
+permissions:
+  contents: write
+defaults:
+  run:
+    shell: bash
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Web bundle + Android project
+        run: |
+          mkdir -p apk/www && cd apk
+          cat > package.json <<'EOF'
+          {"private":true,"dependencies":{"@capacitor/android":"8.6.2","@capacitor/cli":"8.6.2","@capacitor/core":"8.6.2","@capgo/capacitor-media-session":"8.1.12","esbuild":"0.28.2"}}
+          EOF
+          cat > capacitor.config.json <<'EOF'
+          {"appId":"io.github.nikhildcrypto.sonora","appName":"SONORA","webDir":"www","backgroundColor":"#07070D","plugins":{"SystemBars":{"style":"DARK"}}}
+          EOF
+          # Chromium WebView has no media-notification UI: forward the page's Media Session calls to the native plugin.
+          cat > native.js <<'EOF'
+          import { Capacitor } from '@capacitor/core';
+          import { MediaSession } from '@capgo/capacitor-media-session';
+
+          if (Capacitor.isNativePlatform()) {
+            let latest = 0;
+            // The plugin drops blob: art and keeps the previous cover when none is sent, so always send a small data: image.
+            const cover = async (src) => {
+              const c = document.createElement('canvas'), g = c.getContext('2d');
+              c.width = c.height = 256;
+              g.fillStyle = '#16161f';
+              g.fillRect(0, 0, 256, 256);
+              try { if (src) g.drawImage(await createImageBitmap(await (await fetch(src)).blob()), 0, 0, 256, 256); } catch {}
+              return c.toDataURL('image/jpeg', 0.8);
+            };
+            Object.defineProperty(navigator, 'mediaSession', { value: {
+              set metadata(m) {
+                const id = ++latest, { title = '', artist = '', album = '', artwork = [] } = m || {};
+                cover(artwork[0] && artwork[0].src).then((src) => id === latest && MediaSession.setMetadata({ title, artist, album, artwork: [{ src }] }));
+              },
+              set playbackState(state) {
+                const a = document.querySelector('audio');
+                // The plugin draws the progress bar from the last position it got, so refresh it before every state change.
+                if (a && a.duration > 0 && isFinite(a.duration)) MediaSession.setPositionState({ duration: a.duration, position: a.currentTime, playbackRate: a.playbackRate || 1 });
+                // Paused with nothing loaded (app start) must not raise a notification.
+                MediaSession.setPlaybackState({ playbackState: state === 'paused' && !(a && a.currentSrc) ? 'none' : state });
+              },
+              setActionHandler(action, handler) { if (handler) MediaSession.setActionHandler({ action }, handler); },
+              setPositionState(p) { if (p) MediaSession.setPositionState(p); },
+            } });
+          }
+          EOF
+          # Self-check: run the bundle on a fake Android bridge and assert what reaches the native plugin.
+          cat > check.js <<'EOF'
+          const vm = require('vm'), fs = require('fs'), assert = require('assert');
+          const calls = [], m = (name, rtype = 'promise') => ({ name, rtype });
+          const audio = { duration: 100, currentTime: 42, playbackRate: 1, currentSrc: 'blob:song' };
+          const win = {
+            androidBridge: {}, navigator: {}, console,
+            Capacitor: {
+              PluginHeaders: [{ name: 'MediaSession', methods: [m('setMetadata'), m('setPlaybackState'), m('setPositionState'), m('setActionHandler', 'callback')] }],
+              nativePromise: (_, name, o) => (calls.push([name, o]), Promise.resolve()),
+              nativeCallback: (_, name, o) => (calls.push([name, o]), Promise.resolve('id')),
+            },
+            document: { querySelector: () => audio, createElement: () => ({ getContext: () => ({ fillRect() {}, drawImage() {} }), toDataURL: () => 'data:image/jpeg;base64,AA' }) },
+            fetch: async () => ({ blob: async () => ({}) }), createImageBitmap: async () => ({}),
+          };
+          win.window = win.globalThis = win;
+          vm.runInNewContext(fs.readFileSync('www/native.js', 'utf8'), win);
+          const ms = win.navigator.mediaSession;
+          ms.setActionHandler('play', () => {});
+          ms.playbackState = 'playing';
+          ms.metadata = { title: 'T', artist: 'A', album: 'B', artwork: [{ src: 'blob:art' }] };
+          ms.playbackState = 'paused';
+          Object.assign(audio, { currentSrc: '', duration: NaN }); // nothing loaded, as at app start
+          ms.playbackState = 'paused';
+          setTimeout(() => {
+            const seen = calls.map(([name, o]) => name + (o.playbackState ? ':' + o.playbackState : ''));
+            assert.deepStrictEqual(seen, ['setActionHandler', 'setPositionState', 'setPlaybackState:playing', 'setPositionState', 'setPlaybackState:paused', 'setPlaybackState:none', 'setMetadata']);
+            assert.strictEqual(calls[1][1].position, 42);
+            assert.ok(calls.at(-1)[1].artwork[0].src.startsWith('data:image/jpeg'));
+            console.log('shim ok');
+          }, 50);
+          EOF
+          npm install --ignore-scripts --no-audit --no-fund
+          npx esbuild native.js --bundle --minify --outfile=www/native.js
+          node check.js
+          # sw.js stays out (the APK carries its own files). The pickers' .lrc/.txt-only filter greys out .lrc on Android, so open it up.
+          sed -e 's#</head>#<script src="native.js"></script></head>#' -e 's#accept="[^"]*lrc[^"]*"#accept="*/*"#g' ../index.html > www/index.html
+          grep -q 'src="native.js"' www/index.html
+          npx cap add android
+
+      - name: Android patches (notification permission, icon)
+        working-directory: apk
+        run: |
+          A=android/app/src/main
+          # Android 13+ keeps notifications, media controls included, hidden until the user allows them.
+          sed -i 's#</manifest>#    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n</manifest>#' "$A/AndroidManifest.xml"
+          cat > "$A/java/io/github/nikhildcrypto/sonora/MainActivity.java" <<'EOF'
+          package io.github.nikhildcrypto.sonora;
+
+          import android.os.Build;
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[] {"android.permission.POST_NOTIFICATIONS"}, 7001);
+              }
+          }
+          EOF
+          if [ -f ../icon-512.png ]; then
+            for d in "$A"/res/mipmap-*dpi; do for f in ic_launcher ic_launcher_round ic_launcher_foreground; do cp ../icon-512.png "$d/$f.png"; done; done
+            # A maskable icon keeps its art inside the central 80%; inset 8.33% maps that onto the adaptive icon's visible circle.
+            sed -i 's#<foreground android:drawable="@mipmap/ic_launcher_foreground"/>#<foreground><inset android:drawable="@mipmap/ic_launcher_foreground" android:inset="8.33%"/></foreground>#' "$A"/res/mipmap-anydpi-v26/*.xml
+            sed -i 's/#FFFFFF/#07070D/' "$A/res/values/ic_launcher_background.xml"
+          fi
+
+      - name: Signing key (optional)
+        env:
+          KS: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+        run: '[ -z "$KS" ] || { mkdir -p ~/.android && echo "$KS" | base64 -d > ~/.android/debug.keystore; }'
+
+      - name: Build
+        working-directory: apk/android
+        run: ./gradlew assembleDebug
+
+      - name: Release
+        working-directory: apk
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk SONORA.apk
+          gh release create "apk-${{ github.run_number }}" SONORA.apk --title "SONORA APK #${{ github.run_number }}" --notes "Debug-signed build" --target "$GITHUB_SHA"
